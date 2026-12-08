@@ -293,7 +293,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
             <h2 id="admin-join-qr-title">امسح الرمز للانضمام</h2>
             <p id="admin-join-qr-message" aria-live="polite"></p>
             <label for="admin-join-base-url">رابط صفحة الانضمام المتاح للهاتف:</label>
-            <input id="admin-join-base-url" type="url" placeholder="http://192.168.1.20:8080/letters_game/index.php">
+            <input id="admin-join-base-url" type="url" placeholder="http://192.168.1.20:8080/letters_game/letters.php">
             <button type="button" class="btn" id="admin-generate-join-qr">إنشاء رمز QR</button>
             <img id="admin-join-qr-image" alt="رمز QR لفتح صفحة الانضمام إلى المسابقة">
             <p><a id="admin-join-link" target="_blank" rel="noopener">فتح رابط الانضمام</a></p>
@@ -429,7 +429,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
             const data = await response.json();
             if (!response.ok) throw new Error(data.error || 'تعذر إنشاء الغرفة.');
             document.getElementById('room-code').textContent = data.room_code;
-            inviteUrl = new URL('index.php?room=' + encodeURIComponent(data.room_code), window.location.href).href;
+            inviteUrl = new URL('letters.php?room=' + encodeURIComponent(data.room_code), window.location.href).href;
             document.getElementById('room-link').textContent = inviteUrl;
             adminRoomCode = data.room_code;
             adminKey = data.admin_token;
@@ -486,7 +486,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
         document.querySelector('#room-admin-panel h2').textContent = 'إدارة المسابقة: ' +
             (adminState.title || 'مسابقة الحروف التفاعلية') + ' — الغرفة ' + adminState.room_code;
         document.getElementById('presentation-link').href = new URL(
-            'index.php?display=1&room=' + encodeURIComponent(adminState.room_code),
+            'letters.php?display=1&room=' + encodeURIComponent(adminState.room_code),
             window.location.href
         ).href;
         const timerInput = document.getElementById('admin-timer-seconds');
@@ -661,13 +661,13 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
             const localUrl = new URL(window.location.href);
             if (serverIp) {
                 localUrl.hostname = serverIp;
-                localUrl.pathname = localUrl.pathname.replace(/admin\.php$/i, 'index.php');
+                localUrl.pathname = localUrl.pathname.replace(/admin\.php$/i, 'letters.php');
                 localUrl.search = '';
                 localUrl.hash = '';
             }
             baseUrlInput.value = serverIp ? localUrl.href : savedBaseUrl;
         } else {
-            baseUrlInput.value = savedBaseUrl || new URL('index.php', window.location.href).href;
+            baseUrlInput.value = savedBaseUrl || new URL('letters.php', window.location.href).href;
         }
         adminJoinQrImage.onload = function () {
             adminJoinQrImage.style.display = 'block';
@@ -680,7 +680,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
             adminJoinQrImage.style.display = 'none';
         };
         document.getElementById('admin-join-qr-message').textContent = isLocalHost && !baseUrlInput.value
-            ? 'لا يمكن للهاتف فتح localhost. أدخل عنوان IP لهذا الكمبيوتر على الشبكة، مثل http://192.168.1.20:8080/letters_game/index.php، ثم أنشئ الرمز.'
+            ? 'لا يمكن للهاتف فتح localhost. أدخل عنوان IP لهذا الكمبيوتر على الشبكة، مثل http://192.168.1.20:8080/letters_game/letters.php، ثم أنشئ الرمز.'
             : 'اضغط «إنشاء رمز QR» لعرض رابط الانضمام.';
         adminJoinQrModal.style.display = 'flex';
         if (baseUrlInput.value) document.getElementById('admin-generate-join-qr').click();
@@ -697,9 +697,9 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
                 ['localhost', '127.0.0.1', '::1'].includes(inviteUrl.hostname)) {
                 throw new Error('استخدم رابطاً أو عنوان IP يمكن للهاتف الوصول إليه، وليس localhost.');
             }
-            inviteUrl.pathname = inviteUrl.pathname.replace(/(?:admin|index)\.php$/i, 'index.php');
-            if (!inviteUrl.pathname.toLowerCase().endsWith('index.php')) {
-                inviteUrl.pathname = inviteUrl.pathname.replace(/\/?$/, '/') + 'index.php';
+            inviteUrl.pathname = inviteUrl.pathname.replace(/(?:admin|index|letters)\.php$/i, 'letters.php');
+            if (!inviteUrl.pathname.toLowerCase().endsWith('letters.php')) {
+                inviteUrl.pathname = inviteUrl.pathname.replace(/\/?$/, '/') + 'letters.php';
             }
             inviteUrl.search = '';
             inviteUrl.hash = '';

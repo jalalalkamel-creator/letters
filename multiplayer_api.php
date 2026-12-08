@@ -155,6 +155,55 @@ function ensure_room_columns($conn)
     }
 }
 
+function pick_random_team($conn, $roomId)
+{
+    $stmt = $conn->prepare('SELECT DISTINCT team FROM game_players WHERE room_id = ?');
+    $stmt->bind_param('i', $roomId);
+    $stmt->execute();
+    $teams = array_column($stmt->get_result()->fetch_all(MYSQLI_ASSOC), 'team');
+    $teams = array_values(array_intersect($teams, ['red', 'blue']));
+    if (!$teams) {
+        $teams = ['red', 'blue'];
+    }
+    return $teams[random_int(0, count($teams) - 1)];
+}
+
+// إحصاءات اللاعبين: عدد الإجابات الصحيحة لكل لاعب وأفضل لاعب
+function build_player_stats($conn, $roomId, $results)
+{
+    $stmt = $conn->prepare('SELECT player_name, team FROM game_players WHERE room_id = ? ORDER BY joined_at, token');
+    $stmt->bind_param('i', $roomId);
+    $stmt->execute();
+    $stats = [];
+    foreach ($stmt->get_result()->fetch_all(MYSQLI_ASSOC) as $player) {
+        $stats[$player['team'] . '|' . $player['player_name']] = [
+            'name' => $player['player_name'],
+            'team' => $player['team'],
+            'correct' => 0
+        ];
+    }
+    foreach ((array)$results as $result) {
+        $team = $result['team'] ?? null;
+        $name = $result['player_name'] ?? null;
+        if ($team === null || $name === null || $name === '') {
+            continue;
+        }
+        $key = $team . '|' . $name;
+        if (isset($stats[$key])) {
+            $stats[$key]['correct']++;
+        }
+    }
+    $stats = array_values($stats);
+    usort($stats, function ($a, $b) {
+        return $b['correct'] <=> $a['correct'];
+    });
+    $top = $stats ? $stats[0]['correct'] : 0;
+    $topPlayers = $top > 0
+        ? array_values(array_filter($stats, function ($p) use ($top) { return $p['correct'] === $top; }))
+        : [];
+    return ['player_stats' => $stats, 'top_players' => $topPlayers, 'top_correct' => $top];
+}
+
 function auto_resolve_expired_question($conn, $roomId)
 {
     $conn->begin_transaction();
@@ -190,13 +239,8 @@ function auto_resolve_expired_question($conn, $roomId)
         'resolved_at' => time(),
         'timed_out' => true
     ];
-    $opposingTeam = $room['current_team'] === 'red' ? 'blue' : 'red';
-    $opponents = $conn->prepare('SELECT COUNT(*) AS total FROM game_players WHERE room_id = ? AND team = ?');
-    $opponents->bind_param('is', $roomId, $opposingTeam);
-    $opponents->execute();
-    $nextTeam = (int)$opponents->get_result()->fetch_assoc()['total'] > 0
-        ? $opposingTeam
-        : $room['current_team'];
+    // لم يجب أحد: يختار النظام الفريق الذي سيختار الحرف التالي عشوائياً
+    $nextTeam = pick_random_team($conn, $roomId);
     $resultsJson = json_encode($results, JSON_UNESCAPED_UNICODE);
     $update = $conn->prepare('UPDATE game_rooms SET moves_json = ?, current_team = ?, timer_deadline = NULL WHERE id = ?');
     $update->bind_param('ssi', $resultsJson, $nextTeam, $roomId);
@@ -338,7 +382,7 @@ try {
             foreach ($teamsStmt->get_result()->fetch_all(MYSQLI_ASSOC) as $teamCount) {
                 $teams[$teamCount['team']] = (int)$teamCount['total'];
             }
-            $firstTeam = $teams['red'] > 0 ? 'red' : 'blue';
+            $firstTeam = pick_random_team($conn, (int)$room['id']);
             $start = $conn->prepare("UPDATE game_rooms SET status = 'playing', current_team = ? WHERE id = ?");
             $start->bind_param('si', $firstTeam, $room['id']);
             $start->execute();
@@ -415,7 +459,7 @@ try {
                     'red' => count(array_filter($results, function ($result) { return ($result['team'] ?? null) === 'red'; })),
                     'blue' => count(array_filter($results, function ($result) { return ($result['team'] ?? null) === 'blue'; }))
                 ]
-            ]);
+            ] + build_player_stats($conn, (int)$room['id'], $results));
         }
 
         if ($action === 'admin_resolve' && $_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -470,12 +514,8 @@ try {
                 'player_name' => $playerName !== '' ? $playerName : null,
                 'resolved_at' => time()
             ];
-            $turnTeam = $awardedTeam ?? $lockedRoom['current_team'];
-            $opposingTeam = $turnTeam === 'red' ? 'blue' : 'red';
-            $opponents = $conn->prepare('SELECT COUNT(*) AS total FROM game_players WHERE room_id = ? AND team = ?');
-            $opponents->bind_param('is', $room['id'], $opposingTeam);
-            $opponents->execute();
-            $nextTeam = (int)$opponents->get_result()->fetch_assoc()['total'] > 0 ? $opposingTeam : $turnTeam;
+            // من أجاب صح يحتفظ فريقه بحق اختيار الحرف التالي، وإن لم يجب أحد فالاختيار عشوائي
+            $nextTeam = $awardedTeam ?? pick_random_team($conn, (int)$room['id']);
             $boardJson = json_encode($board, JSON_UNESCAPED_UNICODE);
             $resultsJson = json_encode($results, JSON_UNESCAPED_UNICODE);
             $status = $winner === null ? 'playing' : 'finished';
@@ -616,7 +656,7 @@ try {
                 'red' => count(array_filter($results, function ($result) { return ($result['team'] ?? null) === 'red'; })),
                 'blue' => count(array_filter($results, function ($result) { return ($result['team'] ?? null) === 'blue'; }))
             ]
-        ]);
+        ] + build_player_stats($conn, (int)$room['id'], $results));
     }
 
     $token = trim((string)($_GET['token'] ?? $input['token'] ?? ''));
@@ -685,13 +725,8 @@ try {
             'resolved_at' => time(),
             'mode' => 'fastest_player'
         ];
-        $opposingTeam = $room['team'] === 'red' ? 'blue' : 'red';
-        $opponents = $conn->prepare('SELECT COUNT(*) AS total FROM game_players WHERE room_id = ? AND team = ?');
-        $opponents->bind_param('is', $room['id'], $opposingTeam);
-        $opponents->execute();
-        $nextTeam = (int)$opponents->get_result()->fetch_assoc()['total'] > 0
-            ? $opposingTeam
-            : $room['team'];
+        // الفريق الذي أجاب صح يختار الحرف التالي
+        $nextTeam = $room['team'];
         $boardJson = json_encode($board, JSON_UNESCAPED_UNICODE);
         $resultsJson = json_encode($results, JSON_UNESCAPED_UNICODE);
         $status = $winner === null ? 'playing' : 'finished';
@@ -745,7 +780,7 @@ try {
                 'answer' => (int)$question['answer_revealed'] === 1 ? $question['answer'] : null,
                 'answer_visible' => (int)$question['answer_revealed'] === 1
             ] : null
-        ]);
+        ] + build_player_stats($conn, (int)$state['room_id'], json_decode($state['moves_json'], true)));
     }
 
     if (($action === 'select' || $action === 'reveal' || $action === 'cancel_question') &&
