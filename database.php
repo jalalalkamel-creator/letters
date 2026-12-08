@@ -16,9 +16,26 @@ function letters_game_db_connection()
 
     $conn = new mysqli(LETTERS_DB_HOST, LETTERS_DB_USER, LETTERS_DB_PASSWORD, LETTERS_DB_NAME);
     $conn->set_charset('utf8mb4');
+    letters_ensure_schema($conn);
+    return $conn;
+}
+
+// يتحقق بسؤال واحد من وجود كل الجداول، ولا ينشئ شيئاً إلا إذا نقص منها جدول
+function letters_ensure_schema($conn)
+{
+    static $checked = false;
+    if ($checked) {
+        return;
+    }
+    $checked = true;
+
+    $required = ['questions', 'game_rooms', 'game_players', 'game_room_questions', 'game_history'];
+    $result = $conn->query("SELECT COUNT(*) AS c FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ('" . implode("','", $required) . "')");
+    if ($result && (int)$result->fetch_assoc()['c'] === count($required)) {
+        return;
+    }
     letters_seed_questions($conn);
     letters_ensure_multiplayer_tables($conn);
-    return $conn;
 }
 
 // ينشئ جدول الأسئلة ويملأه من questions_data.csv عند أول تشغيل إذا كان فارغاً
@@ -99,5 +116,20 @@ function letters_ensure_multiplayer_tables($conn)
         answer_revealed TINYINT(1) NOT NULL DEFAULT 0,
         PRIMARY KEY (room_id),
         CONSTRAINT fk_game_room_questions_room FOREIGN KEY (room_id) REFERENCES game_rooms(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    // سجل المباريات المنتهية؛ يبقى بعد حذف الغرف القديمة (لذلك لا يرتبط بمفتاح خارجي)
+    $conn->query("CREATE TABLE IF NOT EXISTS game_history (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        room_id BIGINT UNSIGNED NOT NULL,
+        room_code CHAR(6) NOT NULL,
+        title VARCHAR(160) NOT NULL,
+        winner VARCHAR(4) NOT NULL,
+        red_score INT NOT NULL DEFAULT 0,
+        blue_score INT NOT NULL DEFAULT 0,
+        players_json LONGTEXT NOT NULL,
+        finished_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uniq_history_room (room_id),
+        INDEX idx_history_finished (finished_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 }

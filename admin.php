@@ -136,6 +136,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' &&
 }
 
 $activeRooms = $conn->query("SELECT room_code, status, created_at FROM game_rooms WHERE status IN ('lobby', 'playing') ORDER BY created_at DESC LIMIT 30")->fetch_all(MYSQLI_ASSOC);
+$questionCounts = [];
+foreach ($conn->query('SELECT letter, COUNT(*) AS total FROM questions GROUP BY letter')->fetch_all(MYSQLI_ASSOC) as $countRow) {
+    $questionCounts[$countRow['letter']] = (int)$countRow['total'];
+}
 $qrServerIp = gethostbyname(gethostname());
 if (!filter_var($qrServerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || strpos($qrServerIp, '127.') === 0) {
     $qrServerIp = '';
@@ -143,15 +147,21 @@ if (!filter_var($qrServerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || strpos($qr
 
 // 1. معالجة الإضافة اليدوية
 if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['manual_submit'])) {
-    $letter = $conn->real_escape_string($_POST['letter']);
-    $question = $conn->real_escape_string($_POST['question']);
-    $answer = $conn->real_escape_string($_POST['answer']);
-    
-    $sql = "INSERT INTO questions (letter, question, answer) VALUES ('$letter', '$question', '$answer')";
-    if ($conn->query($sql) === TRUE) {
-        $message = "<div class='success'>تم إضافة السؤال بنجاح!</div>";
+    $letter = trim((string)($_POST['letter'] ?? ''));
+    $question = trim((string)($_POST['question'] ?? ''));
+    $answer = trim((string)($_POST['answer'] ?? ''));
+
+    if ($letter === '' || mb_strlen($letter) > 5 || $question === '' || $answer === '') {
+        $message = "<div class='error'>أكمل الحرف والسؤال والإجابة.</div>";
     } else {
-        $message = "<div class='error'>خطأ: " . $conn->error . "</div>";
+        $insertStmt = $conn->prepare('INSERT INTO questions (letter, question, answer) VALUES (?, ?, ?)');
+        $insertStmt->bind_param('sss', $letter, $question, $answer);
+        if ($insertStmt->execute()) {
+            $message = "<div class='success'>تم إضافة السؤال بنجاح!</div>";
+        } else {
+            error_log('Letters admin: failed to add a question: ' . $conn->error);
+            $message = "<div class='error'>تعذر حفظ السؤال.</div>";
+        }
     }
 }
 
@@ -164,13 +174,17 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
         fgetcsv($handle); 
         
         $count = 0;
-        while (($data = fgetcsv($handle, 1000, ",")) !== FALSE) {
+        $insertStmt = $conn->prepare('INSERT INTO questions (letter, question, answer) VALUES (?, ?, ?)');
+        while (($data = fgetcsv($handle, 5000, ",")) !== FALSE) {
             if (count($data) >= 3) {
-                $letter = $conn->real_escape_string(trim($data[0]));
-                $question = $conn->real_escape_string(trim($data[1]));
-                $answer = $conn->real_escape_string(trim($data[2]));
-                
-                $conn->query("INSERT INTO questions (letter, question, answer) VALUES ('$letter', '$question', '$answer')");
+                $letter = trim($data[0]);
+                $question = trim($data[1]);
+                $answer = trim($data[2]);
+                if ($letter === '' || mb_strlen($letter) > 5 || $question === '' || $answer === '') {
+                    continue;
+                }
+                $insertStmt->bind_param('sss', $letter, $question, $answer);
+                $insertStmt->execute();
                 $count++;
             }
         }
@@ -251,6 +265,8 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
                 <h3>النتيجة</h3>
                 <div id="admin-scores" class="admin-scores"></div>
                 <p id="admin-room-status"></p>
+                <p id="admin-team-counts"></p>
+                <button type="button" id="start-game-btn" class="btn" style="display:none;background:#10ac84;" onclick="startGameNow()">▶ ابدأ اللعبة الآن</button>
                 <div id="admin-players"></div>
             </div>
         </div>
@@ -326,7 +342,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
     <?= $message ?>
 
     <h2>إنشاء غرفة لعب جماعي</h2>
-    <p>حدد العدد الإجمالي للاعبين، ثم شارك رمز الغرفة مع اللاعبين. تبدأ اللعبة تلقائياً عند اكتمال العدد.</p>
+    <p>حدد العدد الإجمالي للاعبين، ثم شارك رمز الغرفة مع اللاعبين. تبدأ اللعبة تلقائياً عند اكتمال العدد، أو يمكنك بدؤها يدوياً من لوحة الغرفة. لا يزيد أي فريق عن نصف العدد الكلي.</p>
     <form id="room-form">
         <div class="form-group">
             <label for="competition-title">عنوان المسابقة:</label>
@@ -361,6 +377,16 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
 
     <div class="divider"></div>
 
+    <h2>تغطية الأسئلة لكل حرف</h2>
+    <p style="color:#7f8c8d;font-size:14px;">الحروف المظللة لديها أقل من 3 أسئلة، وقد تتكرر أسئلتها بسرعة.</p>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;">
+        <?php foreach (['أ','ب','ت','ث','ج','ح','خ','د','ذ','ر','ز','س','ش','ص','ض','ط','ظ','ع','غ','ف','ق','ك','ل','م','ن'] as $coverageLetter): $total = $questionCounts[$coverageLetter] ?? 0; ?>
+            <span style="min-width:58px;padding:6px 10px;border-radius:8px;text-align:center;font-weight:bold;background:<?= $total < 3 ? '#fde2e2' : '#e8f7ee' ?>;color:<?= $total < 3 ? '#b42318' : '#166534' ?>;"><?= htmlspecialchars($coverageLetter, ENT_QUOTES, 'UTF-8') ?>: <?= $total ?></span>
+        <?php endforeach; ?>
+    </div>
+
+    <div class="divider"></div>
+
     <!-- نموذج الإضافة اليدوية -->
     <h2>إضافة سؤال واحد يدوياً</h2>
     <form method="POST">
@@ -383,6 +409,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
         <div class="form-group">
             <label>الإجابة الصحيحة:</label>
             <input type="text" name="answer" required placeholder="اكتب الإجابة هنا...">
+            <small style="color:#7f8c8d;">لقبول أكثر من إجابة صحيحة افصل بينها بالرمز | مثل: القاهرة | مصر. يتجاهل التصحيح الهمزات والتشكيل و"ال" التعريف.</small>
         </div>
         <button type="submit" name="manual_submit" class="btn">حفظ السؤال</button>
     </form>
@@ -402,6 +429,8 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
     </form>
 </div>
 
+<script src="assets/qrcode.js"></script>
+<script src="assets/qr-helper.js"></script>
 <script>
     let inviteUrl = '';
     let adminRoomCode = '';
@@ -503,6 +532,13 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
         }
         document.getElementById('admin-room-status').textContent +=
             ` — طريقة الإجابة: ${adminState.answer_mode === 'fastest_player' ? 'سباق الإجابات' : 'تحكيم المشرف'}`;
+        const redCount = adminState.players.filter(player => player.team === 'red').length;
+        const blueCount = adminState.players.length - redCount;
+        document.getElementById('admin-team-counts').textContent = `الأحمر: ${redCount} لاعب — الأزرق: ${blueCount} لاعب`;
+        const startButton = document.getElementById('start-game-btn');
+        startButton.style.display = adminState.status === 'lobby' ? 'inline-block' : 'none';
+        startButton.disabled = redCount === 0 || blueCount === 0;
+        startButton.title = startButton.disabled ? 'يلزم لاعب واحد على الأقل في كل فريق' : '';
         const canShowJoinQr = adminState.status === 'lobby' && adminState.players.length < adminState.max_players;
         document.getElementById('admin-join-qr-controls').style.display = canShowJoinQr ? 'block' : 'none';
         if (!canShowJoinQr) adminJoinQrModal.style.display = 'none';
@@ -638,6 +674,10 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
         runAdminAction('admin_undo');
     }
 
+    function startGameNow() {
+        if (confirm('بدء اللعبة الآن؟ لن يستطيع أحد الانضمام بعد البدء.')) runAdminAction('admin_start');
+    }
+
     function finishGame(team) {
         runAdminAction('admin_finish', {team});
     }
@@ -711,8 +751,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
             link.style.display = 'inline';
             document.getElementById('admin-copy-join-link').style.display = 'inline-block';
             message.textContent = 'جارٍ إنشاء رمز QR...';
-            adminJoinQrImage.src = 'https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=' +
-                encodeURIComponent(inviteUrl.href);
+            adminJoinQrImage.src = lettersQrDataUrl(inviteUrl.href);
         } catch (error) {
             message.textContent = error.message;
         }
@@ -745,7 +784,13 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['csv_submit']) && isset
         });
         document.getElementById('admin-room-code').textContent = adminRoomCode;
         refreshRoomAdmin();
-        adminPollTimer = setInterval(refreshRoomAdmin, 1500);
+        const scheduleAdminRefresh = function () {
+            adminPollTimer = setTimeout(async function () {
+                await refreshRoomAdmin();
+                scheduleAdminRefresh();
+            }, document.hidden ? 8000 : (adminState && adminState.status === 'finished' ? 5000 : 1500));
+        };
+        scheduleAdminRefresh();
         adminClockTimer = setInterval(renderAdminTimer, 1000);
     }
 </script>

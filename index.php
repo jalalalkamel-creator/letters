@@ -34,6 +34,7 @@ $games = [
         .game-card h2 { margin: 0 0 8px; font-size: 26px; }
         .game-card p { margin: 0 0 16px; color: #475569; line-height: 1.6; }
         .play { display: inline-block; padding: 10px 28px; border-radius: 50px; background: linear-gradient(145deg, #1dd1a1, #10ac84); color: #fff; font-weight: 900; }
+        .hall-link { color: #2c3e50; font-weight: bold; }
         @media (max-width: 520px) { h1 { font-size: 32px; margin-top: 80px; } }
     </style>
 </head>
@@ -51,5 +52,6 @@ $games = [
             </a>
         <?php endforeach; ?>
     </main>
+    <p style="margin-top:32px;"><a class="hall-link" href="hall.php">🏆 لوحة الشرف وسجل المباريات</a></p>
 </body>
 </html>

@@ -117,6 +117,7 @@ if (!filter_var($qrServerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || strpos($qr
                 <option value="blue">الفريق الأزرق</option>
             </select>
             <button type="submit" class="btn bg-green">انضم إلى اللعبة</button>
+            <button type="button" class="btn btn-show open-instructions">📖 تعليمات اللعبة</button>
         </form>
         <div id="join-error"></div>
     </section>
@@ -147,6 +148,8 @@ if (!filter_var($qrServerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || strpos($qr
                 <li>من يجيب إجابة صحيحة يكسب المربع لفريقه، <b>ويبقى لفريقه حق اختيار الحرف التالي</b>.</li>
                 <li>إن انتهى الوقت ولم يجب أحد، لا يكسب أحد المربع، ويُختار الفريق الذي سيختار الحرف التالي <b>عشوائياً</b>.</li>
                 <li>تُحتسب الإجابة إما بقرار المشرف، أو بسباق الإجابات حيث تأخذ أسرع إجابة صحيحة المربع.</li>
+                <li>لا تتأثر الإجابة بالهمزات والتشكيل ولا بـ"ال" التعريف في بدايتها.</li>
+                <li>لا يزيد أي فريق عن نصف عدد اللاعبين، ويجب أن يكون اسم كل لاعب مختلفاً داخل الغرفة.</li>
                 <li>يفوز الفريق الذي يكمل مساره المتصل أولاً، وتظهر في النهاية إحصاءات اللاعبين وأفضل لاعب.</li>
             </ol>
             <div style="text-align:center;"><button type="button" class="btn btn-close" id="close-instructions">إغلاق</button></div>
@@ -172,7 +175,7 @@ if (!filter_var($qrServerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || strpos($qr
                 <a id="presentation-join-link" target="_blank" rel="noopener"></a>
             </div>
             <button type="button" class="btn btn-blue" id="show-join-qr" style="display:none;">عرض QR لانضمام المتسابقين</button>
-            <button type="button" class="btn btn-show" id="show-instructions">📖 تعليمات اللعبة</button>
+            <button type="button" class="btn btn-show open-instructions">📖 تعليمات اللعبة</button>
             <p><a href="index.php" class="btn btn-close">العودة إلى الصفحة الرئيسية</a></p>
         </div>
     </section>
@@ -189,6 +192,7 @@ if (!filter_var($qrServerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || strpos($qr
     <div id="game-board"></div>
     
     <div>
+        <button class="btn btn-action btn-show open-instructions" type="button">📖 تعليمات اللعبة</button>
         <button class="btn btn-action bg-green" onclick="leaveRoom()">الخروج للانضمام إلى غرفة أخرى</button>
     </div>
 
@@ -228,6 +232,8 @@ if (!filter_var($qrServerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || strpos($qr
     </div>
     </main>
 
+    <script src="assets/qrcode.js"></script>
+    <script src="assets/qr-helper.js"></script>
     <script>
         let playerToken = localStorage.getItem('letters_game_token') || '';
         let roomCode = localStorage.getItem('letters_game_room') || '';
@@ -495,10 +501,9 @@ if (!filter_var($qrServerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || strpos($qr
             presentationJoinLink.href = inviteUrl.href;
             presentationJoinLink.textContent = inviteUrl.href;
 
-            const qrUrl = 'https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=' +
-                encodeURIComponent(inviteUrl.href);
-            if (presentationJoinQrImage.getAttribute('src') !== qrUrl) {
-                presentationJoinQrImage.src = qrUrl;
+            if (presentationJoinQrImage.dataset.href !== inviteUrl.href) {
+                presentationJoinQrImage.dataset.href = inviteUrl.href;
+                presentationJoinQrImage.src = lettersQrDataUrl(inviteUrl.href);
             }
             presentationJoinQr.style.display = 'block';
         }
@@ -576,8 +581,7 @@ if (!filter_var($qrServerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || strpos($qr
                 link.style.display = 'inline';
                 document.getElementById('copy-join-link').style.display = 'inline-block';
                 message.textContent = 'جارٍ إنشاء رمز QR...';
-                joinQrImage.src = 'https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=' +
-                    encodeURIComponent(inviteUrl.href);
+                joinQrImage.src = lettersQrDataUrl(inviteUrl.href);
             } catch (error) {
                 message.textContent = error.message;
             }
@@ -598,8 +602,10 @@ if (!filter_var($qrServerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || strpos($qr
             if (event.target === joinQrModal) joinQrModal.style.display = 'none';
         });
 
-        document.getElementById('show-instructions').addEventListener('click', function () {
-            document.getElementById('instructions-modal').style.display = 'flex';
+        document.querySelectorAll('.open-instructions').forEach(function (button) {
+            button.addEventListener('click', function () {
+                document.getElementById('instructions-modal').style.display = 'flex';
+            });
         });
         document.getElementById('close-instructions').addEventListener('click', function () {
             document.getElementById('instructions-modal').style.display = 'none';
@@ -694,9 +700,30 @@ if (!filter_var($qrServerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || strpos($qr
             document.getElementById('join-panel').style.display = 'none';
             document.getElementById('game-app').style.display = 'block';
             await syncGameState();
-            if (!pollingTimer) pollingTimer = setInterval(syncGameState, 1800);
+            if (!pollingTimer) scheduleSync();
             if (!clockTimer) clockTimer = setInterval(renderTimer, 1000);
         }
+
+        // وتيرة الاستعلام تتكيّف مع الحالة لتخفيف الحمل على الخادم
+        function nextSyncDelay() {
+            if (document.hidden) return 10000;
+            if (!gameState) return 2000;
+            if (gameState.status === 'finished') return 6000;
+            if (gameState.question) return 1500;
+            return 2500;
+        }
+
+        function scheduleSync() {
+            pollingTimer = setTimeout(async function () {
+                await syncGameState();
+                if (pollingTimer) scheduleSync();
+            }, nextSyncDelay());
+        }
+
+        document.addEventListener('visibilitychange', function () {
+            // عند العودة إلى التبويب نحدّث الحالة فوراً دون المساس بجدولة الاستعلام الدوري
+            if (!document.hidden && pollingTimer && gameState) syncGameState();
+        });
 
         async function syncGameState() {
             if (syncInProgress) return;
@@ -861,7 +888,8 @@ if (!filter_var($qrServerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || strpos($qr
         function leaveRoom(reload = true) {
             localStorage.removeItem('letters_game_token');
             localStorage.removeItem('letters_game_room');
-            if (pollingTimer) clearInterval(pollingTimer);
+            if (pollingTimer) clearTimeout(pollingTimer);
+            pollingTimer = null;
             if (clockTimer) clearInterval(clockTimer);
             if (reload) window.location.href = 'letters.php';
             else {
@@ -1024,7 +1052,13 @@ if (!filter_var($qrServerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || strpos($qr
             document.querySelector('.admin-btn').style.display = 'none';
             document.getElementById('presentation-screen').classList.add('active');
             refreshPresentation();
-            presentationTimer = setInterval(refreshPresentation, 1500);
+            const schedulePresentation = function () {
+                presentationTimer = setTimeout(async function () {
+                    await refreshPresentation();
+                    schedulePresentation();
+                }, document.hidden ? 8000 : (presentationState && presentationState.status === 'finished' ? 5000 : 2000));
+            };
+            schedulePresentation();
             presentationClockTimer = setInterval(renderPresentationTimer, 1000);
         } else if (playerToken && roomCode) {
             startGameView().catch(() => leaveRoom(false));

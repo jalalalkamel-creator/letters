@@ -27,10 +27,59 @@ function normalize_answer($answer)
     } else {
         $answer = strtolower($answer);
     }
-    $answer = strtr($answer, ['أ' => 'ا', 'إ' => 'ا', 'آ' => 'ا', 'ٱ' => 'ا']);
+    $answer = strtr($answer, ['أ' => 'ا', 'إ' => 'ا', 'آ' => 'ا', 'ٱ' => 'ا', 'ى' => 'ي', 'ة' => 'ه']);
     $answer = preg_replace('/[\x{064B}-\x{065F}\x{0670}\x{0640}]/u', '', $answer);
+    // تجاهل "ال" التعريف في بداية كل كلمة (الأردن = اردن)
+    $answer = preg_replace('/(^|[\p{Z}\s])ال(?=\S{2,})/u', '$1', $answer);
     $answer = preg_replace('/[\p{P}\p{Z}\s]+/u', '', $answer);
     return $answer;
+}
+
+// الإجابة النموذجية قد تحوي بدائل مقبولة مفصولة بـ | أو /
+function answer_alternatives($expected)
+{
+    $parts = preg_split('/\s*[|\/]\s*/u', (string)$expected);
+    $parts = array_values(array_filter(array_map('trim', $parts), function ($part) { return $part !== ''; }));
+    return $parts ?: [trim((string)$expected)];
+}
+
+function answer_matches($submitted, $expected)
+{
+    $normalized = normalize_answer($submitted);
+    if ($normalized === '') {
+        return false;
+    }
+    foreach (answer_alternatives($expected) as $alternative) {
+        if ($normalized === normalize_answer($alternative)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function display_answer($expected)
+{
+    return implode(' أو ', answer_alternatives($expected));
+}
+
+// يختار سؤالاً عشوائياً للحرف مع تجنب الأسئلة التي سُئلت سابقاً في الغرفة
+function pick_question($conn, $letter, $usedQuestions)
+{
+    $usedQuestions = array_values(array_unique(array_filter($usedQuestions, 'is_string')));
+    if ($usedQuestions) {
+        $placeholders = implode(',', array_fill(0, count($usedQuestions), '?'));
+        $stmt = $conn->prepare("SELECT question, answer FROM questions WHERE letter = ? AND question NOT IN ($placeholders) ORDER BY RAND() LIMIT 1");
+        $stmt->bind_param(str_repeat('s', count($usedQuestions) + 1), $letter, ...$usedQuestions);
+        $stmt->execute();
+        $question = $stmt->get_result()->fetch_assoc();
+        if ($question) {
+            return $question;
+        }
+    }
+    $stmt = $conn->prepare('SELECT question, answer FROM questions WHERE letter = ? ORDER BY RAND() LIMIT 1');
+    $stmt->bind_param('s', $letter);
+    $stmt->execute();
+    return $stmt->get_result()->fetch_assoc();
 }
 
 function find_board_winner($board, $preferredTeam = null)
@@ -92,6 +141,20 @@ function find_board_winner($board, $preferredTeam = null)
 
 function finish_room_if_board_has_winner($conn, $roomId)
 {
+    // فحص سريع بلا قفل حتى لا نفتح معاملة عند كل استعلام دوري إذا لم يكن هناك فائز
+    $peekStmt = $conn->prepare('SELECT status, board_json, moves_json FROM game_rooms WHERE id = ?');
+    $peekStmt->bind_param('i', $roomId);
+    $peekStmt->execute();
+    $peek = $peekStmt->get_result()->fetch_assoc();
+    if (!$peek || $peek['status'] !== 'playing') {
+        return;
+    }
+    $peekMoves = json_decode($peek['moves_json'], true);
+    $peekLast = is_array($peekMoves) && $peekMoves ? $peekMoves[count($peekMoves) - 1] : null;
+    if (find_board_winner(json_decode($peek['board_json'], true), $peekLast['team'] ?? null) === null) {
+        return;
+    }
+
     $conn->begin_transaction();
     $roomStmt = $conn->prepare('SELECT status, board_json, moves_json FROM game_rooms WHERE id = ? FOR UPDATE');
     $roomStmt->bind_param('i', $roomId);
@@ -114,6 +177,9 @@ function finish_room_if_board_has_winner($conn, $roomId)
         $clearQuestion->execute();
     }
     $conn->commit();
+    if ($winner !== null) {
+        archive_finished_room($conn, $roomId);
+    }
 }
 
 function add_missing_column($conn, $column, $definition)
@@ -153,6 +219,41 @@ function ensure_room_columns($conn)
     if (!isset($columns['title'])) {
         add_missing_column($conn, 'title', "VARCHAR(160) NOT NULL DEFAULT 'مسابقة الحروف التفاعلية'");
     }
+}
+
+// يحفظ المباراة المنتهية في سجل المباريات (مرة واحدة لكل غرفة)
+function archive_finished_room($conn, $roomId)
+{
+    $stmt = $conn->prepare('SELECT room_code, title, status, winner, moves_json FROM game_rooms WHERE id = ?');
+    $stmt->bind_param('i', $roomId);
+    $stmt->execute();
+    $room = $stmt->get_result()->fetch_assoc();
+    if (!$room || $room['status'] !== 'finished' || !in_array($room['winner'], ['red', 'blue'], true)) {
+        return;
+    }
+    $results = json_decode($room['moves_json'], true);
+    $stats = build_player_stats($conn, $roomId, $results);
+    $redScore = count(array_filter((array)$results, function ($r) { return ($r['team'] ?? null) === 'red'; }));
+    $blueScore = count(array_filter((array)$results, function ($r) { return ($r['team'] ?? null) === 'blue'; }));
+    $playersJson = json_encode($stats['player_stats'], JSON_UNESCAPED_UNICODE);
+    $insert = $conn->prepare('INSERT IGNORE INTO game_history (room_id, room_code, title, winner, red_score, blue_score, players_json) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    $insert->bind_param('isssiis', $roomId, $room['room_code'], $room['title'], $room['winner'], $redScore, $blueScore, $playersJson);
+    $insert->execute();
+}
+
+// يحذف الغرف القديمة (بعد حفظ المنتهية منها في السجل). اللاعبون وأسئلة الغرف تُحذف معها تلقائياً
+function cleanup_old_rooms($conn, $days = 7)
+{
+    $days = max(1, (int)$days);
+    $old = $conn->prepare("SELECT id FROM game_rooms WHERE status = 'finished' AND created_at < (NOW() - INTERVAL ? DAY)");
+    $old->bind_param('i', $days);
+    $old->execute();
+    foreach ($old->get_result()->fetch_all(MYSQLI_ASSOC) as $row) {
+        archive_finished_room($conn, (int)$row['id']);
+    }
+    $delete = $conn->prepare('DELETE FROM game_rooms WHERE created_at < (NOW() - INTERVAL ? DAY)');
+    $delete->bind_param('i', $days);
+    $delete->execute();
 }
 
 function pick_random_team($conn, $roomId)
@@ -206,6 +307,15 @@ function build_player_stats($conn, $roomId, $results)
 
 function auto_resolve_expired_question($conn, $roomId)
 {
+    $peekStmt = $conn->prepare('SELECT status, timer_deadline FROM game_rooms WHERE id = ?');
+    $peekStmt->bind_param('i', $roomId);
+    $peekStmt->execute();
+    $peek = $peekStmt->get_result()->fetch_assoc();
+    if (!$peek || $peek['status'] !== 'playing' || $peek['timer_deadline'] === null ||
+        (int)$peek['timer_deadline'] > time()) {
+        return false;
+    }
+
     $conn->begin_transaction();
     $roomStmt = $conn->prepare('SELECT status, board_json, current_team, moves_json, timer_deadline FROM game_rooms WHERE id = ? FOR UPDATE');
     $roomStmt->bind_param('i', $roomId);
@@ -235,7 +345,7 @@ function auto_resolve_expired_question($conn, $roomId)
         'team' => null,
         'previous_team' => $room['current_team'],
         'question' => $question['question'],
-        'answer' => $question['answer'],
+        'answer' => display_answer($question['answer']),
         'resolved_at' => time(),
         'timed_out' => true
     ];
@@ -299,6 +409,7 @@ try {
             answer_revealed TINYINT(1) NOT NULL DEFAULT 0,
             CONSTRAINT fk_game_room_questions_room FOREIGN KEY (room_id) REFERENCES game_rooms(id) ON DELETE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        cleanup_old_rooms($conn);
         $maxPlayers = filter_var($input['max_players'] ?? null, FILTER_VALIDATE_INT);
         if ($maxPlayers === false || $maxPlayers < 2 || $maxPlayers > 50) {
             respond(['error' => 'حدد عدد لاعبين بين 2 و50.'], 400);
@@ -369,6 +480,23 @@ try {
             $conn->rollback();
             respond(['error' => 'اكتمل عدد اللاعبين في هذه الغرفة.'], 409);
         }
+        $name = preg_replace('/\s+/u', ' ', $name);
+        $nameStmt = $conn->prepare('SELECT 1 FROM game_players WHERE room_id = ? AND player_name = ? LIMIT 1');
+        $nameStmt->bind_param('is', $room['id'], $name);
+        $nameStmt->execute();
+        if ($nameStmt->get_result()->num_rows > 0) {
+            $conn->rollback();
+            respond(['error' => 'هذا الاسم مستخدم في الغرفة، اختر اسماً آخر.'], 409);
+        }
+        // توازن الفرق: لا يزيد أي فريق عن نصف العدد الكلي (مقرّباً للأعلى)
+        $teamCap = (int)ceil((int)$room['max_players'] / 2);
+        $teamCountStmt = $conn->prepare('SELECT COUNT(*) AS total FROM game_players WHERE room_id = ? AND team = ?');
+        $teamCountStmt->bind_param('is', $room['id'], $team);
+        $teamCountStmt->execute();
+        if ((int)$teamCountStmt->get_result()->fetch_assoc()['total'] >= $teamCap) {
+            $conn->rollback();
+            respond(['error' => 'اكتمل عدد لاعبي ' . ($team === 'red' ? 'الفريق الأحمر' : 'الفريق الأزرق') . '، اختر الفريق الآخر.'], 409);
+        }
         $token = bin2hex(random_bytes(32));
         $insert = $conn->prepare('INSERT INTO game_players (token, room_id, player_name, team) VALUES (?, ?, ?, ?)');
         $insert->bind_param('siss', $token, $room['id'], $name, $team);
@@ -391,7 +519,7 @@ try {
         respond(['token' => $token, 'room_code' => $code]);
     }
 
-    if (in_array($action, ['admin_state', 'admin_resolve', 'admin_timer', 'admin_undo', 'admin_finish'], true)) {
+    if (in_array($action, ['admin_state', 'admin_resolve', 'admin_timer', 'admin_undo', 'admin_finish', 'admin_start'], true)) {
         if (!is_admin_authenticated()) {
             respond(['error' => 'سجّل الدخول إلى صفحة المشرف أولاً.'], 401);
         }
@@ -452,7 +580,7 @@ try {
                     'cell' => (int)$question['cell_index'],
                     'letter' => json_decode($room['board_json'], true)[$question['cell_index']]['letter'],
                     'question' => $question['question'],
-                    'answer' => $question['answer']
+                    'answer' => display_answer($question['answer'])
                 ] : null,
                 'results' => $results,
                 'scores' => [
@@ -510,7 +638,7 @@ try {
                 'team' => $awardedTeam,
                 'previous_team' => $lockedRoom['current_team'],
                 'question' => $question['question'],
-                'answer' => $question['answer'],
+                'answer' => display_answer($question['answer']),
                 'player_name' => $playerName !== '' ? $playerName : null,
                 'resolved_at' => time()
             ];
@@ -526,6 +654,7 @@ try {
             $clear->bind_param('i', $room['id']);
             $clear->execute();
             $conn->commit();
+            archive_finished_room($conn, (int)$room['id']);
             respond(['ok' => true]);
         }
 
@@ -578,6 +707,34 @@ try {
             $update = $conn->prepare("UPDATE game_rooms SET board_json = ?, moves_json = ?, current_team = ?, winner = NULL, status = 'playing', timer_deadline = NULL WHERE id = ?");
             $update->bind_param('sssi', $boardJson, $resultsJson, $currentTeam, $room['id']);
             $update->execute();
+            $dropHistory = $conn->prepare('DELETE FROM game_history WHERE room_id = ?');
+            $dropHistory->bind_param('i', $room['id']);
+            $dropHistory->execute();
+            $conn->commit();
+            respond(['ok' => true]);
+        }
+
+        if ($action === 'admin_start' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $conn->begin_transaction();
+            $lock = $conn->prepare('SELECT id, status FROM game_rooms WHERE id = ? FOR UPDATE');
+            $lock->bind_param('i', $room['id']);
+            $lock->execute();
+            $lockedRoom = $lock->get_result()->fetch_assoc();
+            if (!$lockedRoom || $lockedRoom['status'] !== 'lobby') {
+                $conn->rollback();
+                respond(['error' => 'اللعبة بدأت بالفعل أو انتهت.'], 409);
+            }
+            $teamsStmt = $conn->prepare('SELECT COUNT(DISTINCT team) AS teams FROM game_players WHERE room_id = ?');
+            $teamsStmt->bind_param('i', $room['id']);
+            $teamsStmt->execute();
+            if ((int)$teamsStmt->get_result()->fetch_assoc()['teams'] < 2) {
+                $conn->rollback();
+                respond(['error' => 'يلزم لاعب واحد على الأقل في كل فريق لبدء اللعبة.'], 409);
+            }
+            $firstTeam = pick_random_team($conn, (int)$room['id']);
+            $start = $conn->prepare("UPDATE game_rooms SET status = 'playing', current_team = ? WHERE id = ?");
+            $start->bind_param('si', $firstTeam, $room['id']);
+            $start->execute();
             $conn->commit();
             respond(['ok' => true]);
         }
@@ -599,6 +756,7 @@ try {
             $clear->bind_param('i', $room['id']);
             $clear->execute();
             $conn->commit();
+            archive_finished_room($conn, (int)$room['id']);
             respond(['ok' => true]);
         }
     }
@@ -648,7 +806,7 @@ try {
                 'cell' => (int)$question['cell_index'],
                 'letter' => $board[$question['cell_index']]['letter'],
                 'question' => $question['question'],
-                'answer' => (int)$question['answer_revealed'] === 1 ? $question['answer'] : null,
+                'answer' => (int)$question['answer_revealed'] === 1 ? display_answer($question['answer']) : null,
                 'answer_visible' => (int)$question['answer_revealed'] === 1
             ] : null,
             'results' => $results,
@@ -704,7 +862,7 @@ try {
             $conn->rollback();
             respond(['error' => 'تم تسجيل إجابة لاعب آخر بالفعل.'], 409);
         }
-        if (normalize_answer($submittedAnswer) !== normalize_answer($question['answer'])) {
+        if (!answer_matches($submittedAnswer, $question['answer'])) {
             $conn->rollback();
             respond(['correct' => false, 'message' => 'إجابة غير صحيحة، يمكنك المحاولة مرة أخرى.']);
         }
@@ -720,7 +878,7 @@ try {
             'player_name' => $room['player_name'],
             'previous_team' => $room['current_team'],
             'question' => $question['question'],
-            'answer' => $question['answer'],
+            'answer' => display_answer($question['answer']),
             'submitted_answer' => $submittedAnswer,
             'resolved_at' => time(),
             'mode' => 'fastest_player'
@@ -737,6 +895,7 @@ try {
         $clearQuestion->bind_param('i', $room['id']);
         $clearQuestion->execute();
         $conn->commit();
+        archive_finished_room($conn, (int)$room['id']);
         respond(['correct' => true, 'message' => 'إجابة صحيحة! فزت بالسؤال لفريقك.']);
     }
 
@@ -777,7 +936,7 @@ try {
             'question' => $question ? [
                 'cell' => (int)$question['cell_index'],
                 'question' => $question['question'],
-                'answer' => (int)$question['answer_revealed'] === 1 ? $question['answer'] : null,
+                'answer' => (int)$question['answer_revealed'] === 1 ? display_answer($question['answer']) : null,
                 'answer_visible' => (int)$question['answer_revealed'] === 1
             ] : null
         ] + build_player_stats($conn, (int)$state['room_id'], json_decode($state['moves_json'], true)));
@@ -786,7 +945,7 @@ try {
     if (($action === 'select' || $action === 'reveal' || $action === 'cancel_question') &&
         $_SERVER['REQUEST_METHOD'] === 'POST') {
         $conn->begin_transaction();
-        $roomStmt = $conn->prepare('SELECT r.id, r.status, r.board_json, r.current_team, r.timer_seconds, r.answer_mode, p.team FROM game_rooms r JOIN game_players p ON p.room_id = r.id WHERE p.token = ? FOR UPDATE');
+        $roomStmt = $conn->prepare('SELECT r.id, r.status, r.board_json, r.current_team, r.timer_seconds, r.answer_mode, r.moves_json, p.team FROM game_rooms r JOIN game_players p ON p.room_id = r.id WHERE p.token = ? FOR UPDATE');
         $roomStmt->bind_param('s', $token);
         $roomStmt->execute();
         $room = $roomStmt->get_result()->fetch_assoc();
@@ -817,11 +976,9 @@ try {
                 $conn->rollback();
                 respond(['error' => 'هذا المربع تم اختياره مسبقاً.'], 409);
             }
-            $questionStmt = $conn->prepare('SELECT question, answer FROM questions WHERE letter = ? ORDER BY RAND() LIMIT 1');
             $letter = $board[$cellIndex]['letter'];
-            $questionStmt->bind_param('s', $letter);
-            $questionStmt->execute();
-            $question = $questionStmt->get_result()->fetch_assoc();
+            $usedQuestions = array_column((array)json_decode($room['moves_json'], true), 'question');
+            $question = pick_question($conn, $letter, $usedQuestions);
             if (!$question) {
                 if ($room['answer_mode'] === 'fastest_player') {
                     $conn->rollback();
